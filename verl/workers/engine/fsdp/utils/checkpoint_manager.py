@@ -459,23 +459,34 @@ class FSDPCheckpointManager(BaseCheckpointManager):
 
             hf_config_tokenizer_path = os.path.join(local_path, "huggingface")
             local_mkdir_safe(hf_config_tokenizer_path)
-            model_config = unwrap_model.config
-            # Some model's name_or_path is empty if not initialized from pretrained,
-            # in this cases, we don't save generation config.
-            if unwrap_model.can_generate() and hasattr(model_config, "name_or_path") and model_config.name_or_path:
-                copy_generation_config(model_config.name_or_path, hf_config_tokenizer_path)
+            # The DeepSeek-V4.1 adapter is not a PreTrainedModel and exposes no
+            # HF-style .config; keep the tokenizer/processor copy and skip the
+            # config tail instead of failing after the shards were written.
+            model_config = getattr(unwrap_model, "config", None)
+            if model_config is not None:
+                # Some model's name_or_path is empty if not initialized from pretrained,
+                # in this cases, we don't save generation config.
+                if unwrap_model.can_generate() and hasattr(model_config, "name_or_path") and model_config.name_or_path:
+                    copy_generation_config(model_config.name_or_path, hf_config_tokenizer_path)
 
-            if hasattr(model_config, "auto_map") and None in model_config.auto_map:
-                model_config.auto_map = {k: v for k, v in model_config.auto_map.items() if k is not None}
+                if hasattr(model_config, "auto_map") and None in model_config.auto_map:
+                    model_config.auto_map = {k: v for k, v in model_config.auto_map.items() if k is not None}
 
-            if self.should_save_hf_model and self.hf_export_dtype is not None:
-                # Record the exported weight dtype instead of the training dtype the model was built with.
-                model_config = copy.deepcopy(model_config)
-                for cfg in (model_config, *(getattr(model_config, k, None) for k in model_config.sub_configs)):
-                    if cfg is not None:
-                        cfg.dtype = self.hf_export_dtype
+                if self.should_save_hf_model and self.hf_export_dtype is not None:
+                    # Record the exported weight dtype instead of the training dtype the model was built with.
+                    model_config = copy.deepcopy(model_config)
+                    for cfg in (model_config, *(getattr(model_config, k, None) for k in model_config.sub_configs)):
+                        if cfg is not None:
+                            cfg.dtype = self.hf_export_dtype
 
-            model_config.save_pretrained(hf_config_tokenizer_path)
+                model_config.save_pretrained(hf_config_tokenizer_path)
+            else:
+                log_with_rank(
+                    "Model exposes no .config (dsv41 adapter): skipping HF config save.",
+                    rank=self.rank,
+                    logger=logger,
+                    log_only_rank_0=True,
+                )
             if self.processing_class is not None:
                 self.processing_class.save_pretrained(hf_config_tokenizer_path)
             log_with_rank(

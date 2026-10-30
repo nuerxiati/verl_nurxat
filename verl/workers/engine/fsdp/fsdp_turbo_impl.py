@@ -163,6 +163,113 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
                 print(f"WARN: grad_norm is not finite: {grad_norm}")
                 self.optimizer.zero_grad()
             else:
+                self._dsv41_prepare_optimizer_step()
                 self.optimizer.step()
 
         return grad_norm.item()
+
+    def _dsv41_prepare_optimizer_step(self):
+        """[dsv41 2026-10-17] E38 诊断/规避钩子：task54 首步 Adam 惰性建状态卡死。
+
+        证据（worklog E38）：卡在 Adam._init_group 的
+        ``state["exp_avg"] = torch.zeros_like(p)`` 内 ~3h，期间设备/主机零分配、
+        零映射增长、futex 短睡 + ~40-50% CPU = 死等而非慢速推进。
+
+        VERL_DSV41_OPT_STATE_DEBUG=1:
+          打印 param group 概况 + 每个参数建状态（step/exp_avg/exp_avg_sq，完全
+          复刻 torch Adam 惰性初始化口径）的进度行（每 25 个或单次 >5s 打一条），
+          另有 30s 看门狗线程报告"当前卡在哪个参数的哪个形状"。预建状态后
+          torch 的 _init_group 会因 len(state)!=0 直接跳过（数值口径不变）。
+        VERL_DSV41_OPT_STATE_DEBUG_DIR:
+          同时把进度行落到该目录下 rank_<pid>.log（防 Ray 日志聚合延迟）。
+        VERL_DSV41_EMPTY_CACHE_BEFORE_OPT=1:
+          step 前 empty_cache + gc（对齐 M27/M28 思路，整理 allocator 状态）。
+        """
+
+        import gc
+        import os
+        import threading
+        import time
+
+        if os.environ.get("VERL_DSV41_EMPTY_CACHE_BEFORE_OPT", "0") == "1":
+            try:
+                torch.npu.empty_cache()
+            except Exception:
+                pass
+            gc.collect()
+
+        if os.environ.get("VERL_DSV41_OPT_STATE_DEBUG", "0") != "1":
+            return
+
+        opt = self.optimizer
+        groups = opt.param_groups
+        total = sum(len(g["params"]) for g in groups)
+
+        dbg_dir = os.environ.get("VERL_DSV41_OPT_STATE_DEBUG_DIR")
+        try:
+            import torch.distributed as _dist
+
+            _rank = _dist.get_rank() if _dist.is_initialized() else -1
+        except Exception:
+            _rank = -1
+
+        def _log(msg):
+            line = f"[opt-state-debug][rank{_rank}] {msg}"
+            print(line, flush=True)
+            if dbg_dir:
+                try:
+                    os.makedirs(dbg_dir, exist_ok=True)
+                    with open(os.path.join(dbg_dir, f"rank{_rank}_pid{os.getpid()}.log"), "a") as fh:
+                        fh.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
+                except Exception:
+                    pass
+
+        _log(f"optimizer={type(opt).__name__} groups={len(groups)} params={total}")
+        if groups and groups[0]["params"]:
+            p0 = groups[0]["params"][0]
+            try:
+                pinned = p0.is_pinned()
+            except Exception:
+                pinned = None
+            _log(
+                f"param0 type={type(p0).__name__} shape={tuple(p0.shape)} dtype={p0.dtype} "
+                f"device={p0.device} grad={'None' if p0.grad is None else tuple(p0.grad.shape)} "
+                f"is_pinned={pinned} local_type={type(getattr(p0, '_local_tensor', None)).__name__}"
+            )
+
+        prog = {"i": 0, "t0": time.time(), "cur": None, "last": -1}
+        stop = threading.Event()
+
+        def _watch():
+            while not stop.wait(30):
+                stuck = "  <=== 30s 无进展" if prog["i"] == prog["last"] else ""
+                _log(f"[watch] created={prog['i']}/{total} cur={prog['cur']} elapsed={time.time() - prog['t0']:.0f}s{stuck}")
+                prog["last"] = prog["i"]
+
+        threading.Thread(target=_watch, daemon=True).start()
+        try:
+            with torch.no_grad():
+                for gi, group in enumerate(groups):
+                    for p in group["params"]:
+                        if p.grad is None:
+                            continue
+                        st = opt.state[p]
+                        if len(st) != 0:
+                            continue
+                        prog["cur"] = f"g{gi} {type(p).__name__}{tuple(p.shape)} {p.dtype} {p.device}"
+                        t0 = time.time()
+                        if group.get("capturable", False) or group.get("fused", False):
+                            st["step"] = torch.zeros((), dtype=torch.float, device=p.device)
+                        else:
+                            st["step"] = torch.tensor(0.0)
+                        st["exp_avg"] = torch.zeros_like(p, memory_format=torch.preserve_format)
+                        st["exp_avg_sq"] = torch.zeros_like(p, memory_format=torch.preserve_format)
+                        if group.get("amsgrad", False):
+                            st["max_exp_avg_sq"] = torch.zeros_like(p, memory_format=torch.preserve_format)
+                        prog["i"] += 1
+                        dt = time.time() - t0
+                        if prog["i"] % 25 == 0 or dt > 5.0:
+                            _log(f"created={prog['i']}/{total} last_dt={dt:.2f}s cur={prog['cur']}")
+        finally:
+            stop.set()
+        _log(f"done created={prog['i']}/{total} elapsed={time.time() - prog['t0']:.0f}s")

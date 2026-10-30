@@ -13,6 +13,7 @@
 # limitations under the License.
 import importlib.machinery
 import importlib.util
+import logging
 import sys
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -26,6 +27,8 @@ from verl.utils import hf_processor, hf_tokenizer
 from verl.utils.misc.fs import copy_to_local
 from verl.utils.misc.import_utils import import_external_libs
 from verl.utils.tensor.model import get_generation_config, update_model_config
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["BaseModelConfig", "HFModelConfig", "MtpConfig", "resolve_fused_kernel_backend"]
 
@@ -296,6 +299,22 @@ class HFModelConfig(BaseConfig):
                 self.local_hf_config_path,
                 trust_remote_code=self.trust_remote_code,
                 attn_implementation=attn_implementation,
+            )
+
+        # DeepSeek-V4.1 vision checkpoints ship no HF ProcessorMixin; build the
+        # reference-backed processor so RLHFDataset can place image spans.
+        if (
+            self.processor is None
+            and getattr(self.hf_config, "model_type", None) == "deepseek_v41"
+            and getattr(self.hf_config, "vision_n_layers", 0) > 0
+        ):
+            from verl.utils.tokenizer.deepseek_v41_vl import build_deepseek_v41_vl_processor
+
+            self.processor = build_deepseek_v41_vl_processor(self.tokenizer, self.local_hf_config_path)
+            logger.info(
+                "Built DeepSeek-V4.1 VL processor (vision_n_layers=%d, image_token_id=%d)",
+                self.hf_config.vision_n_layers,
+                self.processor.image_token_id,
             )
 
         override_config_kwargs = {}
