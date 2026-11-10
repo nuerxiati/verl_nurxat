@@ -1665,6 +1665,9 @@ class vLLMHttpServer:
             and getattr(mtp_config, "enable", False)
             and getattr(mtp_config, "enable_rollout", False)
         )
+        override = os.getenv("MY_ENV_DSV41_SLEEP_LEVEL", "").strip()
+        if override in ("1", "2") and not mtp_rollout_enabled and not self.lora_as_adapter:
+            return int(override)
         checkpoint_backend = getattr(getattr(self.config, "checkpoint_engine", None), "backend", None)
         engine_kwargs = (
             self.config.get("engine_kwargs", {})
