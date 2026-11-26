@@ -43,15 +43,18 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 
+from verl.utils import tensordict_utils as tu
 from verl.utils.device import get_device_id
 
 from ..base import EngineRegistry
@@ -64,6 +67,95 @@ logger = logging.getLogger(__name__)
 _EXPERT_WEIGHT_PATTERN = re.compile(r"^layers\.(\d+)\.ffn\.experts\.(\d+)\.(w1|w2|w3)\.weight$")
 # The adapter wraps the backbone as ``self.model``, the checkpoint names the backbone.
 _MODEL_PREFIX = "model."
+
+
+def _pad_nested_to_multiple(tensor: torch.Tensor, multiple: int, pad_value: int) -> torch.Tensor:
+    """Right-pad every jagged sequence to a multiple of ``multiple``."""
+    if multiple <= 1 or not tensor.is_nested:
+        return tensor
+    offsets = tensor.offsets()
+    lengths = offsets.diff()
+    padded_lengths = (lengths + multiple - 1) // multiple * multiple
+    if torch.equal(padded_lengths, lengths):
+        return tensor
+    values = tensor.values()
+    chunks = []
+    for start, length, padded_length in zip(
+        offsets[:-1].tolist(), lengths.tolist(), padded_lengths.tolist(), strict=True
+    ):
+        chunks.append(values[start : start + length])
+        if padded_length > length:
+            chunks.append(values.new_full((padded_length - length,) + tuple(values.shape[1:]), pad_value))
+    new_offsets = torch.cat(
+        [
+            offsets.new_zeros(1),
+            torch.cumsum(padded_lengths.to(offsets.dtype), dim=0),
+        ]
+    )
+    return torch.nested.nested_tensor_from_jagged(torch.cat(chunks), new_offsets)
+
+
+def _pack_dsv41_token_types(micro_batch, lengths, padded_lengths, pad_token_id):
+    """Flatten per-sample token types and insert the same TND tail padding."""
+    token_types = micro_batch.get("token_types", None)
+    if token_types is None:
+        return None
+    if token_types.is_nested:
+        values, offsets = token_types.values(), token_types.offsets()
+        rows = [values[start : start + length] for start, length in zip(offsets[:-1].tolist(), lengths, strict=True)]
+    elif token_types.dim() == 2 and token_types.shape[0] == len(lengths):
+        attention_mask = micro_batch.get("attention_mask", None)
+        has_mask = attention_mask is not None and attention_mask.shape == token_types.shape
+        rows = []
+        for row, length in zip(token_types, lengths, strict=True):
+            if has_mask:
+                mask = attention_mask[len(rows)].bool()
+                valid = row[mask]
+                rows.append(valid if valid.numel() == length else row[:length])
+            else:
+                rows.append(row[:length])
+    elif token_types.numel() == sum(lengths):
+        flat = token_types.reshape(-1)
+        rows = []
+        offset = 0
+        for length in lengths:
+            rows.append(flat[offset : offset + length])
+            offset += length
+    else:
+        raise ValueError(
+            "TND token_types layout mismatch: "
+            f"shape={tuple(token_types.shape)}, lengths={lengths}, padded_lengths={padded_lengths}"
+        )
+    packed = []
+    for row, length, padded_length in zip(rows, lengths, padded_lengths, strict=True):
+        if row.numel() > length:
+            row = row[:length]
+        elif row.numel() < length:
+            row = torch.nn.functional.pad(row, (0, length - row.numel()), value=-1)
+        packed.append(row)
+        if padded_length > length:
+            packed.append(row.new_full((padded_length - length,), -1))
+    return torch.cat(packed).unsqueeze(0)
+
+
+def _shift_dsv41_image_offsets(images, padded_lengths):
+    """Move image spans to absolute TND offsets and flatten them into one row.
+
+    ``forward_backbone`` indexes the packed hidden states as ``h[0, start:end]``.
+    A TND micro-batch therefore has one logical batch row even when it contains
+    several documents.  The first document starts at zero; the old cumsum
+    shifted it by its own length and made the first image span empty.
+    """
+    if images is None or len(images) != len(padded_lengths):
+        return images
+    starts = [0] + torch.tensor(padded_lengths, dtype=torch.long).cumsum(0).tolist()[:-1]
+    flattened = []
+    for sample, sample_start in zip(images, starts, strict=True):
+        flattened.extend(
+            replace(image, start=int(image.start) + int(sample_start))
+            for image in sample or ()
+        )
+    return [flattened]
 
 
 def _normalize_dsv41_images(images):
@@ -978,19 +1070,46 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
             self.ulysses_sequence_parallel_size = cp_size
 
     def prepare_model_inputs(self, micro_batch):
-        """Drop the position ids verl hands to HF-style models.
+        """Build either padded BSND or packed TND inputs for the V4.1 adapter."""
+        use_remove_padding = tu.get_non_tensor_data(
+            data=micro_batch, key="use_remove_padding", default=False
+        )
+        padded_lengths = None
+        packed_token_types = None
+        if use_remove_padding:
+            input_ids = micro_batch["input_ids"]
+            if not input_ids.is_nested:
+                raise ValueError("DeepSeek-V4.1 remove_padding requires nested input_ids")
+            lengths = input_ids.offsets().diff().tolist()
+            alignment = int(os.environ.get("MY_ENV_DSV41_TND_ALIGNMENT", "0") or "0")
+            if alignment <= 0:
+                alignment = int(getattr(self, "_dsv41_tnd_alignment", 1) or 1)
+            pad_token_id = tu.get_non_tensor_data(data=micro_batch, key="pad_token_id", default=0)
+            packed_input_ids = _pad_nested_to_multiple(input_ids, alignment, pad_token_id)
+            padded_lengths = packed_input_ids.offsets().diff().tolist()
+            micro_batch["input_ids"] = packed_input_ids
+            packed_token_types = _pack_dsv41_token_types(
+                micro_batch, lengths, padded_lengths, pad_token_id
+            )
 
-        The V4.1 reference forward indexes its RoPE tables by absolute position and reads
-        padding from ``attention_mask``; it has no ``position_ids`` input (passing one is
-        rejected). verl's padded batch path always builds one, so remove it here. Packed
-        (remove-padding) inputs would need per-sequence positions the reference forward
-        cannot consume, so fail loudly instead of training on wrong positions.
-        """
         model_inputs, output_args = super().prepare_model_inputs(micro_batch)
         model_inputs.pop("position_ids", None)
-        if model_inputs.get("cu_seqlens") is not None:
+        if use_remove_padding:
+            cu_seqlens = model_inputs.pop("cu_seqlens", None)
+            model_inputs.pop("cu_seqlens_cpu", None)
+            if cu_seqlens is None or cu_seqlens.numel() < 2:
+                raise ValueError("TND packing did not produce cu_seqlens")
+            actual_seq_len = cu_seqlens[1:].contiguous()
+            if int(actual_seq_len[-1].item()) != int(model_inputs["input_ids"].numel()):
+                raise ValueError(
+                    "TND actual_seq_len does not cover the packed tokens: "
+                    f"{actual_seq_len.tolist()} vs {model_inputs['input_ids'].numel()}"
+                )
+            model_inputs["sfa_layout"] = "TND"
+            model_inputs["actual_seq_len"] = actual_seq_len.to(torch.int32)
+        elif model_inputs.get("cu_seqlens") is not None:
             raise NotImplementedError(
-                "DeepSeek-V4.1 training does not support packed (remove-padding) inputs; "
+                "DeepSeek-V4.1 training only supports packed inputs through TND; "
                 "set actor_rollout_ref.model.use_remove_padding=False."
             )
         # [2026-10-19 countbenchqa VL] The agent loop stores token_types at the
@@ -998,8 +1117,11 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
         # micro-batch to its own longest valid sequence, so align here.
         images = model_inputs.get("images")
         if images is not None:
-            model_inputs["images"] = _normalize_dsv41_images(images)
-        token_types = model_inputs.get("token_types")
+            images = _normalize_dsv41_images(images)
+            if padded_lengths is not None:
+                images = _shift_dsv41_image_offsets(images, padded_lengths)
+            model_inputs["images"] = images
+        token_types = packed_token_types if packed_token_types is not None else model_inputs.get("token_types")
         input_ids = model_inputs.get("input_ids")
         if token_types is not None and input_ids is not None:
             seq_len = int(input_ids.shape[1])
@@ -1056,6 +1178,14 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
             max_seq_len=self._dsv41_max_seq_len(),
             max_batch_size=self._dsv41_max_batch_size(),
         )
+        compress_ratios = tuple(
+            int(ratio)
+            for ratio in getattr(getattr(training_model, "model_args", None), "compress_ratios", ())
+            if int(ratio) > 0
+        )
+        self._dsv41_tnd_alignment = math.lcm(*compress_ratios) if compress_ratios else 1
+        _log_rank0("dsv41 TND alignment=%d compress_ratios=%s", self._dsv41_tnd_alignment, compress_ratios)
+
         if vision_enabled:
             # [2026-10-19 countbenchqa VL] The vision tower/aligner and the three
             # image-span delimiter vectors are not part of the FSDP plan (the
