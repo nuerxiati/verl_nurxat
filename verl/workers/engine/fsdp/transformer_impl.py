@@ -613,7 +613,10 @@ class FSDPEngine(BaseEngine):
         # Load base model with specified configuration and dtype
         module = self._build_module()
         try:
-            self.pass_packed_cu_seqlens = "cu_seqlens" in signature(module.forward).parameters
+            forward_parameters = signature(module.forward).parameters
+            self.pass_packed_cu_seqlens = (
+                "cu_seqlens" in forward_parameters or "actual_seq_len" in forward_parameters
+            )
         except (TypeError, ValueError):
             self.pass_packed_cu_seqlens = False
         # Apply LoRA adapters if low-rank adaptation is enabled
