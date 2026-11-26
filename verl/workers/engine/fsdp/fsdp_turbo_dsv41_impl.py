@@ -1177,6 +1177,13 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
             # VERL_DSV41_VISION 仍控制 verl 侧冻结/FSDP 忽略项；本实验=1，与建塔一致。
             max_seq_len=self._dsv41_max_seq_len(),
             max_batch_size=self._dsv41_max_batch_size(),
+            # Honor turbo_config.memory.chunk_loss. Without this the config was
+            # silently ignored and the adapter always materialised the full
+            # [tokens, vocab] FP32 logits plus its cross-entropy workspace.
+            chunk_loss=bool(self.fsdp_turbo_config.memory.chunk_loss),
+            chunk_loss_size=int(self.fsdp_turbo_config.memory.chunk_loss_size),
+            # Same for model.head_compute_dtype, which was also silently ignored.
+            head_compute_dtype=str(self.fsdp_turbo_config.model.head_compute_dtype),
         )
         compress_ratios = tuple(
             int(ratio)
@@ -1206,6 +1213,12 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
                 _log_rank0("vision tower enabled: %d parameters frozen", frozen)
             else:
                 _log_rank0("vision tower enabled: parameters remain trainable (not FSDP-managed!)")
+        _log_rank0(
+            "dsv41 chunk_loss=%s chunk_loss_size=%d head_dtype=%s",
+            getattr(training_model, "enable_chunk_loss", None),
+            getattr(training_model, "chunk_size", -1),
+            getattr(training_model.model.head, "compute_dtype", None),
+        )
         initialize_deepseek_v41_model(training_model)
         training_model = prepare_deepseek_v41_model_for_fsdp(
             training_model,
