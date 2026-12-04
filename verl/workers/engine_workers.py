@@ -711,6 +711,22 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @DistProfiler.annotate(color="red", role="actor_update", scheduled=True)
     @_with_routing_replay_flag(enabled=True)
     def update_actor(self, data: TensorDict) -> TensorDict:
+        # [codex task2] Graph-capture mode exposed a state-loss on some colocated
+        # replicas: the inner TrainingWorker's loss_fn stayed None even though
+        # init_model ran.  Re-bind it here from the owning worker's config (the
+        # binding is a plain local assignment, no collective), and say so loudly
+        # so the anomaly is visible in the log instead of failing mid-forward.
+        if getattr(self.actor, "loss_fn", None) is None:
+            if getattr(self, "loss_fn", None) is None:
+                from functools import partial as _partial
+                from verl.workers.utils.losses import ppo_loss as _ppo_loss
+                self.loss_fn = _partial(_ppo_loss, config=self.config.actor)
+            print(
+                f"[CODEX] actor loss_fn was None on rank={getattr(self, 'rank', '?')} "
+                f"before update_actor; re-binding from worker config.",
+                flush=True,
+            )
+            self.actor.set_loss_fn(self.loss_fn)
         output = self.actor.train_mini_batch(data=data)
         return output.cpu() if output is not None else None
 
