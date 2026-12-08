@@ -54,8 +54,8 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
-from verl.utils import tensordict_utils as tu
-from verl.utils.device import get_device_id
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.distributed.device import get_device_id
 
 from ..base import EngineRegistry
 from .fsdp_turbo_impl import FSDPTurboEngineWithLMHead
