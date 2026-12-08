@@ -1056,7 +1056,13 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
             return
 
         first_expert_id = param.device_mesh.get_coordinate()[shard_mesh_dims[0]] * local.shape[0]
-        materialized = local.to(get_device_id(), non_blocking=True)
+        # Prefer the shard AdamWSwap just updated on device. ``local`` is the
+        # host copy under cpu offload; uploading it again is the extra H2D.
+        retained = self._retained_device_local(param)
+        if retained is not None and tuple(retained.shape) == tuple(local.shape):
+            materialized = retained
+        else:
+            materialized = local.to(get_device_id(), non_blocking=True)
         yield from split_fused_expert_tensor(name, materialized, first_expert_id=first_expert_id)
 
     def _build_module(self):

@@ -208,6 +208,46 @@ class FSDPEngine(BaseEngine):
     def is_optimizer_offload_enabled(self) -> bool:
         return self._is_offload_optimizer
 
+    def set_retain_updated_params(self, mode: Optional[str]) -> None:
+        """Keep the last step's device shards for update_weights.
+
+        ``"copy"`` writes the host shard immediately and keeps the device shard.
+        ``"defer"`` skips that write-back until after update_weights, then overlaps
+        it with the next generate. Any other value turns the optimization off.
+        """
+        self._retain_updated_params_mode = mode if mode in ("defer", "copy") else None
+
+    def _apply_retain_updated_params_mode(self) -> None:
+        opt = getattr(self, "optimizer", None)
+        if opt is None or not hasattr(opt, "retain_updated_params"):
+            return
+        opt.retain_updated_params = getattr(self, "_retain_updated_params_mode", None)
+
+    def _retained_device_local(self, param):
+        """Device-resident shard from the last AdamWSwap step, if one was kept.
+
+        Host and device copies both exist in ``copy`` mode. Callers that publish
+        weights must use this tensor; the host shard is the copy FSDP will
+        all-gather on the next forward.
+        """
+        opt = getattr(self, "optimizer", None)
+        fn = getattr(opt, "retained_device_param", None)
+        if fn is None:
+            return None
+        return fn(param)
+
+    def release_retained_updated_params(self) -> None:
+        opt = getattr(self, "optimizer", None)
+        fn = getattr(opt, "release_retained_params", None)
+        if fn is not None:
+            fn()
+
+    def wait_deferred_param_d2h(self) -> None:
+        opt = getattr(self, "optimizer", None)
+        fn = getattr(opt, "wait_deferred_param_d2h", None)
+        if fn is not None:
+            fn()
+
     def is_mp_src_rank_with_outputs(self):
         if self.ulysses_device_mesh is not None:
             is_collect = self.ulysses_device_mesh["sp"].get_local_rank() == 0
@@ -781,6 +821,8 @@ class FSDPEngine(BaseEngine):
         if scaler is not None:
             scaler.unscale_(self.optimizer)
 
+        self._apply_retain_updated_params_mode()
+
         if isinstance(self.module, FSDP):
             grad_norm = self.module.clip_grad_norm_(self.optimizer_config.clip_grad)
         elif isinstance(self.module, FSDPModule):
@@ -993,11 +1035,21 @@ class FSDPEngine(BaseEngine):
         The default materializes the parameter as-is, all-gathering DTensor shards onto
         the local device. Engines override this to stream a parameter in smaller pieces
         (see the DeepSeek-V4.1 engine's expert weights).
+
+        When AdamWSwap kept the updated shard on device, that shard is the one
+        gathered. The host shard is a second copy and must not be uploaded again.
         """
+        retained = self._retained_device_local(param)
         if isinstance(param, DTensor):
-            yield name, param.to(get_device_id(), non_blocking=True).full_tensor()
+            if retained is not None:
+                placed = DTensor.from_local(
+                    retained, param.device_mesh, param.placements, run_check=False
+                )
+                yield name, placed.full_tensor()
+            else:
+                yield name, param.to(get_device_id(), non_blocking=True).full_tensor()
         else:
-            yield name, param
+            yield name, retained if retained is not None else param
 
     def get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
         per_tensor_param, peft_config = self._get_per_tensor_param(
@@ -1130,6 +1182,9 @@ class EngineEvalModeCtx(BaseEngineCtx):
     def __enter__(self):
         assert isinstance(self.engine, FSDPEngine)
         super().__enter__()
+        # Host shards must be current before a forward reads them. A deferred
+        # D2H from the previous update overlaps generate and finishes here.
+        self.engine.wait_deferred_param_d2h()
         self.prev_sp_group = get_ulysses_sequence_parallel_group()
         set_ulysses_sequence_parallel_group(self.engine.ulysses_parallel_group)
         self.engine.module.eval()
@@ -1156,6 +1211,7 @@ class EngineTrainModeCtx(BaseEngineCtx):
     def __enter__(self):
         assert isinstance(self.engine, FSDPEngine)
         super().__enter__()
+        self.engine.wait_deferred_param_d2h()
         self.prev_sp_group = get_ulysses_sequence_parallel_group()
         set_ulysses_sequence_parallel_group(self.engine.ulysses_parallel_group)
         self.engine.module.train()
