@@ -308,6 +308,13 @@ class TrainingWorker(Worker, DistProfilerExtension):
                     update_lr_scheduler=batch_idx == total_num_iterations - 1,
                     disable_auto_offload=True,
                 )
+                # Only the last step's device shards are what update_weights must
+                # publish. Earlier steps write host shards the usual way so the
+                # next mini-batch's forward does not read a stale copy.
+                retain_mode = os.environ.get("VERL_DSV41_RETAIN_UPDATED_PARAMS", "0").strip().lower()
+                is_last_step = batch_idx == total_num_iterations - 1
+                if hasattr(self.engine, "set_retain_updated_params"):
+                    self.engine.set_retain_updated_params(retain_mode if is_last_step else None)
                 # Name the mini-batch in the trace so each iteration of this otherwise identical
                 # loop is distinguishable when the whole step is recorded (continuous mode).
                 with torch.profiler.record_function(f"mini_batch{batch_idx}"):
@@ -731,6 +738,32 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         return output.cpu() if output is not None else None
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def start_memory_snapshot(self):
+        """Enable allocator memory-history recording in this worker process.
+
+        Driven by the trainer at the step selected by VERL_DSV41_MEM_SNAPSHOT_STEP;
+        snapshots are written under VERL_DSV41_MEM_SNAPSHOT_DIR.
+        """
+        from verl.utils.memory_utils import start_mem_snapshot_recording
+
+        return start_mem_snapshot_recording()
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def dump_memory_snapshot(self, tag: str = "train", sub_dir: str = None):
+        """Dump this worker's recorded memory history to VERL_DSV41_MEM_SNAPSHOT_DIR."""
+        from verl.utils.memory_utils import dump_mem_snapshot
+
+        path = dump_mem_snapshot(tag=tag, sub_dir=sub_dir)
+        return str(path) if path is not None else None
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def stop_memory_snapshot(self):
+        """Stop allocator memory-history recording in this worker process."""
+        from verl.utils.memory_utils import stop_mem_snapshot_recording
+
+        stop_mem_snapshot_recording()
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=False):
         assert "actor" in self.role, "load_checkpoint only support actor role"
         self.actor.load_checkpoint(local_path, hdfs_path, del_local_after_load)
@@ -770,6 +803,17 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         # Resolve mode: "auto" falls back to config, explicit values take precedence
         effective_mode = mode if mode != "auto" else self.config.rollout.checkpoint_engine.backend
 
+        try:
+            return await self._update_weights_impl(global_steps, effective_mode)
+        finally:
+            # Device shards kept across the step are either published to host
+            # (defer, overlapped with the next generate) or dropped (copy).
+            engine = getattr(getattr(self, "actor", None), "engine", None)
+            release = getattr(engine, "release_retained_updated_params", None)
+            if release is not None:
+                release()
+
+    async def _update_weights_impl(self, global_steps: int = None, effective_mode: str = "naive"):
         # 0. send_weights only for async training with disaggregated trainer and rollout
         if effective_mode != "naive":
             if effective_mode == "delta_sharded":

@@ -126,6 +126,8 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         if scaler is not None:
             scaler.unscale_(self.optimizer)
 
+        self._apply_retain_updated_params_mode()
+
         from fsdp_turbo.training.clip_grads import clip_grad_norm
 
         grad_norm_value = clip_grad_norm(model=self.module, max_norm=self.optimizer_config.clip_grad)
