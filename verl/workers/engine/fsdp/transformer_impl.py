@@ -765,6 +765,17 @@ class FSDPEngine(BaseEngine):
         # and _build_fsdp_module, so self.scaler may not be set.
         scaler = getattr(self, "scaler", None)
 
+        import os as _os2, time as _time2
+        _prof2 = _os2.environ.get("MY_ENV_UPDATE_PROFILE") == "1"
+        if _prof2:
+            def _sync2():
+                try:
+                    import torch as _torch2
+                    _torch2.npu.synchronize()
+                except Exception:
+                    pass
+            self._prof_fwd = 0.0
+            self._prof_bwd = 0.0
         for micro_batch_idx, micro_batch in enumerate(micro_batches):
             sync_ctx = (
                 nullcontext()
@@ -777,7 +788,12 @@ class FSDPEngine(BaseEngine):
             # distinguishable "micro_batch<i>" row -- nested under the update loop's "mini_batch<i>"
             # when training, or directly under the stage for log-prob.
             with ctx, sync_ctx, torch.profiler.record_function(f"micro_batch{micro_batch_idx}"):
+                if _prof2:
+                    _sync2(); _tm0 = _time2.perf_counter()
                 loss, meta_info = self.forward_step(micro_batch, loss_function=loss_function, forward_only=forward_only)
+                if _prof2:
+                    _sync2(); _tm1 = _time2.perf_counter()
+                    self._prof_fwd += _tm1 - _tm0
 
                 if not forward_only:
                     if scaler is not None:
@@ -789,6 +805,8 @@ class FSDPEngine(BaseEngine):
                         # full-length nested tensors across the mini-batch (∝ ppo_mini_batch * rollout_n) → OOM.
                         # Specialized callers such as Tinker may opt in when their response requires these outputs.
                         meta_info.pop("model_output", None)
+                    if _prof2:
+                        _sync2(); self._prof_bwd += _time2.perf_counter() - _tm1
 
             output_lst.append(meta_info)
 
@@ -1522,9 +1540,17 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
     def forward_step(self, micro_batch: TensorDict, loss_function, forward_only):
         device_name = get_device_name()
+        import os as _os3, time as _time3
+        _prof3 = _os3.environ.get("MY_ENV_UPDATE_PROFILE") == "1"
+        if _prof3:
+            import torch as _torch3
+            _torch3.npu.synchronize(); _tp0 = _time3.perf_counter()
         # actually, we should avoid assigning like this...
         micro_batch = micro_batch.to(get_device_id())
         model_inputs, output_args = self.prepare_model_inputs(micro_batch=micro_batch)
+        if _prof3:
+            _torch3.npu.synchronize(); _tp1 = _time3.perf_counter()
+            self._prof_prep = getattr(self, "_prof_prep", 0.0) + (_tp1 - _tp0)
 
         # Honor mixed_precision.param_dtype resolved during FSDP setup. When dtype is fp32,
         # autocast is a no-op at best and a footgun at worst, so skip it entirely.
@@ -1541,11 +1567,17 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 **model_inputs,
                 use_cache=False,
             )  # prevent model thinks we are generating
+            if _prof3:
+                _torch3.npu.synchronize(); _tp2 = _time3.perf_counter()
+                self._prof_module = getattr(self, "_prof_module", 0.0) + (_tp2 - _tp1)
 
             model_output = self.prepare_model_outputs(
                 output=raw_output, output_args=output_args, micro_batch=micro_batch, logits_processor_func=loss_function
             )
 
+            if _prof3:
+                _torch3.npu.synchronize(); _tp3 = _time3.perf_counter()
+                self._prof_post = getattr(self, "_prof_post", 0.0) + (_tp3 - _tp2)
             if loss_function is not None:
                 loss, metrics = loss_function(
                     model_output=model_output, data=micro_batch, dp_group=self.get_data_parallel_group()
@@ -1554,6 +1586,9 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 assert forward_only, "forward_only must be True when loss_function is None"
                 loss = torch.tensor(1.0, device=device_name)
                 metrics = {}
+            if _prof3:
+                _torch3.npu.synchronize(); _tp4 = _time3.perf_counter()
+                self._prof_loss = getattr(self, "_prof_loss", 0.0) + (_tp4 - _tp3)
 
             # Detach before this lands in forward_backward_batch's output_lst; see detach_tree.
             output = {

@@ -1154,6 +1154,10 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
         # rank's row range from the checkpoint afterwards (see
         # :meth:`_load_host_engram_tables`).
         vision_enabled = os.environ.get("VERL_DSV41_VISION", "0") == "1"
+        _build_extra_kwargs = {}
+        if os.environ.get("MY_ENV_TRAIN_FUSED_PARTIAL_ROPE", "0") == "1":
+            # CANN InplacePartialRotaryMul for q/o RoPE (FSDPTurbo >= ba1fd61).
+            _build_extra_kwargs["use_fused_partial_rotary"] = True
         training_model = build_deepseek_v41_model(
             tokenizer=self.model_config.tokenizer,
             # [1030 rebase] 新 FSDPTurbo 的 host-offload engram 表默认在 meta 上构造，
@@ -1190,6 +1194,7 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
             chunk_loss_size=int(self.fsdp_turbo_config.memory.chunk_loss_size),
             # Same for model.head_compute_dtype, which was also silently ignored.
             head_compute_dtype=str(self.fsdp_turbo_config.model.head_compute_dtype),
+            **_build_extra_kwargs,
         )
         compress_ratios = tuple(
             int(ratio)
