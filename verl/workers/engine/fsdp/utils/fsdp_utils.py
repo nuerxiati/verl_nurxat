@@ -238,6 +238,13 @@ def offload_fsdp_optimizer(optimizer):
             state = optimizer.state[param]
             for key, value in state.items():
                 if isinstance(value, torch.Tensor):
+                    # [cpu_offload A/B 2026-12-07] A swap optimizer (AdamWSwap) keeps the
+                    # authoritative copy of its moments on host and shrinks the device
+                    # storage to 0 (storage().resize_(0)). Such a tensor has data_ptr()==0;
+                    # copying it D2H raises aclrtMemcpyAsync "src cannot be a NULL pointer".
+                    # The host copy is already where this function would put it, so skip.
+                    if value.data_ptr() == 0 or value.untyped_storage().size() == 0:
+                        continue
                     state[key] = value.to("cpu", non_blocking=True)
 
 
@@ -250,6 +257,10 @@ def load_fsdp_optimizer(optimizer, device_id):
             state = optimizer.state[param]
             for key, value in state.items():
                 if isinstance(value, torch.Tensor):
+                    # Swapped-out (host-owned) tensors have no device storage; the swap
+                    # optimizer materializes them itself before use.
+                    if value.data_ptr() == 0 or value.untyped_storage().size() == 0:
+                        continue
                     state[key] = value.to(device_id, non_blocking=True)
 
 
