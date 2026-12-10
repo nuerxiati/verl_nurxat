@@ -22,6 +22,7 @@ REWARD_PRESETS: tuple[str, ...] = (
     "math_verify",
     "math_dapo",
     "geo3k",
+    "countbenchqa",
 )
 
 
@@ -55,6 +56,8 @@ def _builtin_preset_for_data_source(data_source: str) -> str | None:
         return "math_dapo"
     if data_source in ["hiyouga/geometry3k"]:
         return "geo3k"
+    if data_source in ["countbenchqa_lite", "countbenchqa"]:
+        return "countbenchqa"
     return None
 
 
@@ -99,6 +102,10 @@ def _compute_preset_score(
         from . import geo3k
 
         return geo3k.compute_score(solution_str, ground_truth)
+    if preset_name == "countbenchqa":
+        from . import countbenchqa
+
+        return countbenchqa.compute_score(solution_str, ground_truth)
     raise NotImplementedError(f"Preset reward function is not implemented for {preset_name=}")
 
 

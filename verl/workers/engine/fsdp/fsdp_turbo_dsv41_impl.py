@@ -1103,6 +1103,20 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
         if use_remove_padding:
             cu_seqlens = model_inputs.pop("cu_seqlens", None)
             model_inputs.pop("cu_seqlens_cpu", None)
+            if cu_seqlens is None:
+                # Upstream only forwards cu_seqlens to models that declare it in
+                # their forward signature (``supports_packed_cu_seqlens``); the
+                # DS-V4.1 adapter consumes ``actual_seq_len`` instead, so rebuild
+                # the packed offsets here from the (already TND-aligned) nested
+                # input_ids and mirror the base engine's right-pad extension.
+                cu_seqlens = micro_batch["input_ids"].offsets().to(
+                    device=model_inputs["input_ids"].device, dtype=torch.long
+                )
+                pad_size = int(output_args.get("pad_size") or 0)
+                if pad_size:
+                    cu_seqlens = torch.cat(
+                        [cu_seqlens, cu_seqlens.new_tensor([int(cu_seqlens[-1].item()) + pad_size])]
+                    )
             if cu_seqlens is None or cu_seqlens.numel() < 2:
                 raise ValueError("TND packing did not produce cu_seqlens")
             actual_seq_len = cu_seqlens[1:].contiguous()
@@ -1154,30 +1168,12 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
         # rank's row range from the checkpoint afterwards (see
         # :meth:`_load_host_engram_tables`).
         vision_enabled = os.environ.get("VERL_DSV41_VISION", "0") == "1"
-        _build_extra_kwargs = {}
-        if os.environ.get("MY_ENV_TRAIN_FUSED_PARTIAL_ROPE", "0") == "1":
-            # CANN InplacePartialRotaryMul for q/o RoPE (FSDPTurbo >= ba1fd61).
-            _build_extra_kwargs["use_fused_partial_rotary"] = True
         training_model = build_deepseek_v41_model(
             tokenizer=self.model_config.tokenizer,
-            # [1030 rebase] 新 FSDPTurbo 的 host-offload engram 表默认在 meta 上构造，
-            # 原 engram_meta_init 形参已移除，保留会 TypeError。
+            # [1030 rebase] 新 FSDPTurbo 的 host-offload engram 表默认在 meta 上构造。
             engram_storage_backend="host_offload",
-            # [1031 融合算子 A/B] 视觉塔是 train/infer 漂移的起点：L0 文本 token
-            # 的 block 输入逐位相同，图像 token 特征却有 ~1.6% 随机误差。推理视觉
-            # attention 用 FIA；训练默认 SDPA 与 FIA 单算子差 0.244%，训练融合
-            # FlashAttentionScore 只差 0.158%，故用 MY_ENV_TRAIN_FUSED_VISION_ATTN=1
-            # 启用视觉融合注意力。LM 稀疏注意力同理保留开关；两者默认 0，
-            # 不改变现有生产启动行为。
-            use_sparse_flash_attn=os.environ.get("MY_ENV_TRAIN_SPARSE_FLASH_ATTN", "0") == "1",
-            use_fused_vision_flash_attn=os.environ.get("MY_ENV_TRAIN_FUSED_VISION_ATTN", "0") == "1",
-            # [1031 融合算子 A/B] 其余训练侧融合开关，默认 0 保持生产行为；
-            # 逐项置 1 可对比其与推理侧融合实现的数值差异。
-            use_fused_mhc=os.environ.get("MY_ENV_TRAIN_FUSED_MHC", "0") == "1",
-            use_fused_compressor=os.environ.get("MY_ENV_TRAIN_FUSED_COMPRESSOR", "0") == "1",
+            # 新版 dsv41 ModelArgs 已删除旧融合开关；保留上游仍支持的 clipped SwiGLU。
             use_fused_clipped_swiglu=os.environ.get("MY_ENV_TRAIN_FUSED_CLIPPED_SWIGLU", "0") == "1",
-            use_triton_inplace_rope=os.environ.get("MY_ENV_TRAIN_TRITON_INPLACE_ROPE", "0") == "1",
-            use_fused_lightning_indexer=os.environ.get("MY_ENV_TRAIN_FUSED_LIGHTNING_INDEXER", "0") == "1",
             # The routed experts stay on meta until the checkpoint loader
             # materializes each rank's shard.
             experts_meta_init=True,
@@ -1186,15 +1182,14 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
             # (ModelArgs.vision_enabled = vision_n_layers > 0)，不再接受 include_vision 形参。
             # VERL_DSV41_VISION 仍控制 verl 侧冻结/FSDP 忽略项；本实验=1，与建塔一致。
             max_seq_len=self._dsv41_max_seq_len(),
-            max_batch_size=self._dsv41_max_batch_size(),
             # Honor turbo_config.memory.chunk_loss. Without this the config was
             # silently ignored and the adapter always materialised the full
             # [tokens, vocab] FP32 logits plus its cross-entropy workspace.
+            ops={k: v for k, v in vars(self.fsdp_turbo_config.ops).items() if k != "config" and v is not None},
             chunk_loss=bool(self.fsdp_turbo_config.memory.chunk_loss),
             chunk_loss_size=int(self.fsdp_turbo_config.memory.chunk_loss_size),
             # Same for model.head_compute_dtype, which was also silently ignored.
             head_compute_dtype=str(self.fsdp_turbo_config.model.head_compute_dtype),
-            **_build_extra_kwargs,
         )
         compress_ratios = tuple(
             int(ratio)
@@ -1230,7 +1225,9 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
             getattr(training_model, "chunk_size", -1),
             getattr(training_model.model.head, "compute_dtype", None),
         )
-        initialize_deepseek_v41_model(training_model)
+        # The checkpoint loader materializes every parameter below; skip the costly
+        # random fill (expert tensors alone take >10 min across 8 ranks).
+        initialize_deepseek_v41_model(training_model, initialize_weights=False)
         training_model = prepare_deepseek_v41_model_for_fsdp(
             training_model,
             device=torch.accelerator.current_accelerator(),

@@ -1058,6 +1058,35 @@ class FSDPEngine(BaseEngine):
         gathered. The host shard is a second copy and must not be uploaded again.
         """
         retained = self._retained_device_local(param)
+        # Small params can be padded in the optimizer shard (numel rounds up), so
+        # the retained device tensor is not always the canonical DTensor shard.
+        # Feeding a padded shard to full_tensor() publishes the padding as extra
+        # elements; the rollout engine then rejects the shape (e.g. the 3-element
+        # hc_*_scale arrived as 8 elements). Fall back to the host shard when the
+        # retained size does not match the param's real local/global extent.
+        if retained is not None and name.endswith(("hc_attn_scale", "hc_ffn_scale")):
+            # These 3-element hyper-connection scales are padded to 8 in the
+            # optimizer shard on some ranks; publishing them through the
+            # retained path hands vLLM 8 elements for a 3-element parameter.
+            # They are tiny, so always take the canonical host shard.
+            local = param.to_local() if isinstance(param, DTensor) else param
+            logger.warning(
+                "retained bypass for %s: retained=%s local=%s global=%s",
+                name, tuple(retained.shape), tuple(local.shape), tuple(param.shape),
+            )
+            retained = None
+        if retained is not None:
+            local = param.to_local() if isinstance(param, DTensor) else param
+            if retained.numel() != local.numel() or retained.numel() > param.numel():
+                logger.warning(
+                    "retained shard mismatch for %s: retained=%s local=%s global=%s; "
+                    "falling back to the canonical shard",
+                    name,
+                    tuple(retained.shape),
+                    tuple(local.shape),
+                    tuple(param.shape),
+                )
+                retained = None
         if isinstance(param, DTensor):
             if retained is not None:
                 placed = DTensor.from_local(
