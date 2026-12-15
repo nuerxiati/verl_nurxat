@@ -56,6 +56,9 @@ import torch.nn as nn
 
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.distributed.device import get_device_id
+from verl.utils.tensor.torch_functional import logprobs_from_logits
+
+from .transformer_impl import _scale_logits_by_temperature
 
 from ..base import EngineRegistry
 from .fsdp_turbo_impl import FSDPTurboEngineWithLMHead
@@ -202,6 +205,77 @@ _FUSED_EXPERT_PARTS = {
 # Fallback sequence length: covers prompt+response of the GRPO config; only sizes the
 # RoPE tables and the per-layer attention scratch caches.
 _DEFAULT_MAX_SEQ_LEN = 8192
+
+
+class _TNDStreamGather(torch.autograd.Function):
+    """Gather unequal packed-TND shards and send each rank only its own gradient.
+
+    Every CP rank computes the same full-sequence loss, so an autograd all-gather
+    would reduce-scatter those identical gradients and multiply them by the CP
+    size. This backward keeps the local slice and does not scale it.
+    """
+
+    @staticmethod
+    def forward(ctx, local: torch.Tensor, group, lengths: torch.Tensor) -> torch.Tensor:
+        seq_lengths = tuple(int(length) for length in lengths.tolist())
+        ctx.group = group
+        ctx.lengths = seq_lengths
+        ctx.rank = dist.get_rank(group)
+        block = max(seq_lengths)
+        if local.shape[1] != seq_lengths[ctx.rank]:
+            raise RuntimeError(
+                f"packed-TND rank {ctx.rank} holds {local.shape[1]} tokens, "
+                f"plan says {seq_lengths[ctx.rank]}"
+            )
+        # The Function's backward reconnects ``local``. all_gather itself must see a
+        # detached buffer or it rejects a tensor that requires grad.
+        padded = torch.nn.functional.pad(local.detach(), (0, 0, 0, block - local.shape[1]))
+        gathered = [torch.empty_like(padded) for _ in seq_lengths]
+        dist.all_gather(gathered, padded.contiguous(), group=group)
+        return torch.cat([shard[:, :length] for shard, length in zip(gathered, seq_lengths)], dim=1)
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor):
+        start = sum(ctx.lengths[: ctx.rank])
+        return grad.narrow(1, start, ctx.lengths[ctx.rank]).contiguous(), None, None
+
+
+def _plain_mapping(value):
+    """Copy a Hydra/OmegaConf node into a plain dict the FSDPTurbo loader accepts."""
+    if value is None:
+        return {}
+    try:
+        from omegaconf import OmegaConf
+
+        if OmegaConf.is_config(value):
+            value = OmegaConf.to_container(value, resolve=True)
+    except Exception:
+        pass
+    if isinstance(value, dict):
+        return dict(value)
+    raise TypeError(f"expected a mapping, got {type(value).__name__}")
+
+
+def _dsv41_tnd_runtime(module):
+    """Find the packed-TND runtime FSDPTurbo attached to the adapter or a wrapper."""
+    seen = set()
+    current = module
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        runtime = getattr(current, "tnd_context_parallel", None)
+        if runtime is not None:
+            return runtime
+        nxt = getattr(current, "_fsdp_wrapped_module", None)
+        if nxt is None:
+            nxt = getattr(current, "module", None)
+        if nxt is None or nxt is current:
+            nxt = getattr(current, "model", None)
+        current = None if nxt is current else nxt
+    for sub in module.modules():
+        runtime = getattr(sub, "tnd_context_parallel", None)
+        if runtime is not None:
+            return runtime
+    return None
 
 
 def _log_rank0(message: str, *args) -> None:
@@ -970,10 +1044,74 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
     def eval_mode(self, **kwargs):
         # [1102 CP] 仅在显式开启时覆盖 eval 标志；默认关闭，行为与改动前一致。
         # 该开关只影响 compute_log_prob 的前向走训练路径，CP=1 时不需要打开。
+        # 打包 TND CP 的 attention 同样只实现了训练态，开 CP 时一并保持 train。
         inner = super().eval_mode(**kwargs)
-        if os.getenv("MY_ENV_DSV41_CP_KEEP_TRAIN_MODE", "0") == "1":
+        if os.getenv("MY_ENV_DSV41_CP_KEEP_TRAIN_MODE", "0") == "1" or self._tnd_cp_active():
             return _KeepTrainFlagEvalCtx(inner, self.module)
         return inner
+
+    def _tnd_cp_active(self) -> bool:
+        config = getattr(self, "fsdp_turbo_config", None)
+        if config is None:
+            return False
+        plan = getattr(config.distributed, "cp_plan", None)
+        return bool(
+            getattr(plan, "tnd_enabled", False) and config.distributed.kv_allgather_parallel_size > 1
+        )
+
+    def _enable_packed_tnd_cp(self) -> None:
+        """Turn kv_allgather>1 into packed TND before FSDPTurbo validates the config.
+
+        The BSND path demands eager rope/einsum/engram kernels. Packed TND keeps
+        the fused kernels and cuts the stream inside FSDPTurbo, which is the
+        path whose step time stays near CP=1. halo_prefix only exchanges the
+        window each query can read.
+        """
+        turbo = _plain_mapping(getattr(self.engine_config, "turbo_config", None))
+        distributed = _plain_mapping(turbo.get("distributed"))
+        cp_size = int(distributed.get("kv_allgather_parallel_size") or 1)
+        if cp_size <= 1:
+            return
+        data = _plain_mapping(turbo.get("data"))
+        data["sfa_layout"] = "TND"
+        turbo["data"] = data
+        cp_plan = _plain_mapping(distributed.get("cp_plan"))
+        cp_plan.setdefault("tnd_exchange_style", "halo_prefix")
+        distributed["cp_plan"] = cp_plan
+        turbo["distributed"] = distributed
+        memory = _plain_mapping(turbo.get("memory"))
+        plan = memory.get("recompute_plan")
+        if memory.get("recompute") in (True, "true", "True", 1, "1") and plan:
+            if isinstance(plan, (list, tuple)):
+                memory["recompute_plan"] = {
+                    "apply_modules": list(plan),
+                    "flatten_inputs": True,
+                    "early_stop": False,
+                }
+            elif isinstance(plan, dict):
+                plan = dict(plan)
+                plan["flatten_inputs"] = True
+                plan["early_stop"] = False
+                memory["recompute_plan"] = plan
+        turbo["memory"] = memory
+        self.engine_config.turbo_config = turbo
+
+    def _init_turbo_config(self):
+        self._enable_packed_tnd_cp()
+        super()._init_turbo_config()
+        if not self._tnd_cp_active():
+            return
+        # The base engine would slice this batch with Ulysses. Packed TND must
+        # see the whole stream and splits it itself; the Ulysses branch also
+        # reads module.config, which this adapter does not have.
+        self.ulysses_sequence_parallel_size = 1
+        self.ulysses_parallel_group = None
+        self.use_ulysses_sp = False
+        _log_rank0(
+            "packed-TND CP=%d exchange=%s (fused ops kept, Ulysses slice off)",
+            self.fsdp_turbo_config.distributed.kv_allgather_parallel_size,
+            self.fsdp_turbo_config.distributed.cp_plan.tnd_exchange_style,
+        )
 
     def _export_param(self, name, param):
         """Stream fused expert parameters one EP shard at a time.
@@ -1151,7 +1289,203 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
                 )
                 token_types = torch.cat([token_types, padding], dim=1)
             model_inputs["token_types"] = token_types[:, :seq_len]
+        if self._tnd_cp_active():
+            model_inputs = self._split_packed_tnd_cp(model_inputs, output_args)
         return model_inputs, output_args
+
+    def _split_packed_tnd_cp(self, model_inputs, output_args):
+        """Cut the packed stream on the KV-AllGather group and remember how to gather logits."""
+        if model_inputs.get("sfa_layout") != "TND":
+            raise RuntimeError("packed-TND CP requires remove-padding TND batches")
+        images = model_inputs.get("images")
+        has_images = bool(images) and any(
+            image is not None
+            for sample in images
+            for image in (sample if isinstance(sample, (list, tuple)) else (sample,))
+        )
+        if has_images:
+            raise NotImplementedError(
+                "Packed-TND context parallelism does not support image inputs yet; "
+                "run the vision batch with kv_allgather_parallel_size=1."
+            )
+        runtime = _dsv41_tnd_runtime(self.module)
+        if runtime is None:
+            raise RuntimeError(
+                "packed-TND CP runtime is not installed. Build the actor with "
+                "kv_allgather_parallel_size>1 so the adapter is constructed with context_parallel=True."
+            )
+        cp_size = dist.get_world_size(runtime.group)
+        lcm = int(runtime.lcm or 1)
+        total = int(model_inputs["input_ids"].shape[1])
+        if lcm <= 0 or total % lcm:
+            raise RuntimeError(f"packed TND length {total} is not a multiple of compression LCM {lcm}")
+        tail = 0
+        if total // lcm < cp_size:
+            # A short micro-batch has fewer compression units than CP ranks.
+            # Extend the last document so every rank gets a slice; the tail is
+            # dropped after the logits gather and never reaches the loss.
+            tail = cp_size * lcm - total
+            model_inputs["input_ids"] = torch.nn.functional.pad(model_inputs["input_ids"], (0, tail), value=0)
+            actual = model_inputs["actual_seq_len"].clone()
+            actual[-1] = actual[-1] + tail
+            model_inputs["actual_seq_len"] = actual
+            token_types = model_inputs.get("token_types")
+            if token_types is not None and token_types.shape[-1] == total:
+                model_inputs["token_types"] = torch.nn.functional.pad(token_types, (0, tail), value=-1)
+        token_types = model_inputs.get("token_types")
+        packed_len = int(model_inputs["input_ids"].shape[1])
+        if token_types is not None and (
+            token_types.ndim != 2 or token_types.shape[0] != 1 or token_types.shape[1] != packed_len
+        ):
+            model_inputs.pop("token_types", None)
+        injected_mask = model_inputs.get("attention_mask") is None
+        if injected_mask:
+            model_inputs["attention_mask"] = torch.ones_like(model_inputs["input_ids"], dtype=torch.bool)
+        model_inputs = runtime.split_batch(model_inputs)
+        if injected_mask:
+            model_inputs["attention_mask"] = None
+        output_args["_tnd_cp_lengths"] = tuple(int(length) for length in runtime.plan.segment_lengths)
+        output_args["_tnd_cp_span"] = (int(runtime.plan.local_start), int(runtime.plan.local_end))
+        output_args["_tnd_cp_group"] = runtime.group
+        output_args["_tnd_cp_tail"] = tail
+        return model_inputs
+
+    def _gather_tnd_stream(self, local: torch.Tensor, output_args) -> torch.Tensor:
+        """All-gather a per-token tensor and drop the short-batch tail.
+
+        ``local`` is this rank's slice, shape ``[local_len]`` or ``[local_len, ...]``.
+        The result matches the packed length the loss still sees.
+        """
+        squeezed = local.dim() == 1
+        if squeezed:
+            local = local.unsqueeze(-1)
+        if local.dim() == 2:
+            local = local.unsqueeze(0)
+        lengths = torch.tensor(output_args["_tnd_cp_lengths"], dtype=torch.long)
+        full = _TNDStreamGather.apply(local, output_args["_tnd_cp_group"], lengths)
+        tail = int(output_args.get("_tnd_cp_tail") or 0)
+        if tail:
+            full = full[:, :-tail]
+        full = full.squeeze(0)
+        if squeezed:
+            full = full.squeeze(-1)
+        return full
+
+    def _tnd_local_slice(self, values: torch.Tensor, output_args, *, pad_value: float) -> torch.Tensor:
+        start, end = output_args["_tnd_cp_span"]
+        piece = values[start:end]
+        missing = (end - start) - int(piece.shape[0])
+        if missing > 0:
+            piece = torch.nn.functional.pad(piece, (0, missing), value=pad_value)
+        return piece
+
+    def prepare_model_outputs(self, output, output_args, micro_batch, logits_processor_func):
+        if output_args.get("_tnd_cp_group") is None:
+            return super().prepare_model_outputs(output, output_args, micro_batch, logits_processor_func)
+        calculate_entropy = tu.get_non_tensor_data(data=micro_batch, key="calculate_entropy", default=False)
+        calculate_sum_pi_squared = tu.get_non_tensor_data(
+            data=micro_batch, key="calculate_sum_pi_squared", default=False
+        )
+        distillation_use_topk = tu.get_non_tensor_data(data=micro_batch, key="distillation_use_topk", default=False)
+        distillation_only = tu.get_non_tensor_data(data=micro_batch, key="distillation_only", default=False)
+        score_centering = tu.get_non_tensor_data(data=micro_batch, key="score_centering", default=False)
+        # Those paths need the full vocabulary tensor (or a fused top-k head this
+        # adapter does not return). The GRPO actor only needs per-token log-probs
+        # and entropy, which stay local and then move as a 1-d gather.
+        if calculate_sum_pi_squared or distillation_use_topk or distillation_only or score_centering:
+            return self._prepare_tnd_cp_outputs_via_full_logits(
+                output, output_args, micro_batch, logits_processor_func
+            )
+        return self._prepare_tnd_cp_local_logprobs(output, output_args, micro_batch, calculate_entropy)
+
+    def _prepare_tnd_cp_outputs_via_full_logits(self, output, output_args, micro_batch, logits_processor_func):
+        logits = getattr(output, "logits", None)
+        if logits is None:
+            raise RuntimeError(
+                "packed-TND CP computes log-probs from dense local logits. "
+                "The adapter returned no logits; leave memory.chunk_loss off for this actor."
+            )
+        squeezed = logits.dim() == 2
+        if squeezed:
+            logits = logits.unsqueeze(0)
+        full = self._gather_tnd_stream(logits.squeeze(0), output_args)
+        if not squeezed:
+            full = full.unsqueeze(0)
+        return super().prepare_model_outputs(
+            replace(output, logits=full), output_args, micro_batch, logits_processor_func
+        )
+
+    def _prepare_tnd_cp_local_logprobs(self, output, output_args, micro_batch, calculate_entropy: bool):
+        logits = getattr(output, "logits", None)
+        if logits is None:
+            raise RuntimeError(
+                "packed-TND CP computes log-probs from dense local logits. "
+                "The adapter returned no logits; leave memory.chunk_loss off for this actor."
+            )
+        from torch.distributed.tensor import DTensor
+
+        if logits.dim() == 3:
+            logits = logits.squeeze(0)
+        if isinstance(logits, DTensor):
+            logits = logits.full_tensor()
+        start, end = output_args["_tnd_cp_span"]
+        if logits.shape[0] != end - start:
+            raise RuntimeError(
+                f"local logits length {logits.shape[0]} != CP span {end - start} "
+                f"(span {start}:{end})"
+            )
+        temperature_is_one = output_args.get("temperature_is_one", False)
+        batch_invariant = self.engine_config.batch_invariant
+        labels = self._tnd_local_slice(output_args["input_ids_rmpad_rolled"], output_args, pad_value=0)
+        temperature = self._tnd_local_slice(output_args["temperature_rmpad"], output_args, pad_value=1)
+        unscaled = logits
+        logits = _scale_logits_by_temperature(
+            logits,
+            temperature.unsqueeze(-1),
+            is_unit_temperature=temperature_is_one,
+        )
+        entropy_local = None
+        if calculate_entropy:
+            entropy_fn = self.compute_entropy_from_logits
+            entropy_logits = logits
+            if self.engine_config.entropy_checkpointing:
+                entropy_local = torch.utils.checkpoint.checkpoint(entropy_fn, entropy_logits)
+            elif self.engine_config.entropy_from_logits_with_chunking:
+                entropy_local = entropy_fn(
+                    entropy_logits,
+                    chunk_size=self.engine_config.entropy_from_logits_chunk_size,
+                )
+            else:
+                entropy_local = entropy_fn(entropy_logits)
+        log_probs = logprobs_from_logits(
+            logits=unscaled if batch_invariant else logits,
+            labels=labels,
+            inplace_backward=not calculate_entropy,
+            batch_invariant=batch_invariant,
+            temperature=None if temperature_is_one else temperature,
+        )
+        offsets = micro_batch["input_ids"].offsets()
+        log_probs = self._trim_gathered_stream(log_probs, output_args, offsets)
+        model_output = {"log_probs": torch.nested.nested_tensor_from_jagged(log_probs, offsets)}
+        if calculate_entropy:
+            entropy = self._trim_gathered_stream(entropy_local, output_args, offsets)
+            model_output["entropy"] = torch.nested.nested_tensor_from_jagged(entropy, offsets)
+        return model_output
+
+    def _trim_gathered_stream(self, local: torch.Tensor, output_args, offsets: torch.Tensor) -> torch.Tensor:
+        """Gather one per-token tensor and drop pads the loss does not see."""
+        if local.dim() > 1:
+            local = local.reshape(-1)
+        packed = self._gather_tnd_stream(local, output_args)
+        pad_size = int(output_args.get("pad_size") or 0)
+        if pad_size:
+            packed = packed[:-pad_size]
+        expected = int(offsets[-1])
+        if packed.shape[0] != expected:
+            raise RuntimeError(
+                f"gathered packed-TND tokens {packed.shape[0]} != micro-batch length {expected}"
+            )
+        return packed
 
     def _build_dsv41_module(self):
         from fsdp_turbo.models.deepseek.deepseek_v41 import (
@@ -1190,6 +1524,9 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
             chunk_loss_size=int(self.fsdp_turbo_config.memory.chunk_loss_size),
             # Same for model.head_compute_dtype, which was also silently ignored.
             head_compute_dtype=str(self.fsdp_turbo_config.model.head_compute_dtype),
+            # CPAttention plus set_tnd_context_parallel. CP=1 keeps the regular
+            # attention class so the fused path is unchanged.
+            context_parallel=self._tnd_cp_active(),
         )
         compress_ratios = tuple(
             int(ratio)
