@@ -1092,11 +1092,27 @@ class FSDPEngine(BaseEngine):
                 placed = DTensor.from_local(
                     retained, param.device_mesh, param.placements, run_check=False
                 )
-                yield name, placed.full_tensor()
+                exported = placed.full_tensor()
             else:
-                yield name, param.to(get_device_id(), non_blocking=True).full_tensor()
+                exported = param.to(get_device_id(), non_blocking=True).full_tensor()
         else:
-            yield name, retained if retained is not None else param
+            exported = retained if retained is not None else param
+        # AdamWSwap's device shard can outgrow the parameter (the 3-element hc
+        # scales are the known case). full_tensor() then publishes the padding
+        # and vLLM rejects it, e.g. engram q_weight (4, 5120) arriving as (8, 5120).
+        logical = tuple(param.shape)
+        logical_numel = 1
+        for extent in logical:
+            logical_numel *= extent
+        if tuple(exported.shape) != logical and exported.numel() >= logical_numel:
+            logger.warning(
+                "export trimmed padded %s: got=%s logical=%s",
+                name,
+                tuple(exported.shape),
+                logical,
+            )
+            exported = exported.reshape(-1)[:logical_numel].contiguous().view(logical)
+        yield name, exported
 
     def get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
         per_tensor_param, peft_config = self._get_per_tensor_param(
