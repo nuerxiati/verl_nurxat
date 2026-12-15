@@ -1058,6 +1058,10 @@ class FSDPEngine(BaseEngine):
         gathered. The host shard is a second copy and must not be uploaded again.
         """
         retained = self._retained_device_local(param)
+        if retained is not None:
+            # Same storage as the updated shard. detach so the IPC send does
+            # not try to serialize a non-leaf tensor that requires grad.
+            retained = retained.detach()
         # Small params can be padded in the optimizer shard (numel rounds up), so
         # the retained device tensor is not always the canonical DTensor shard.
         # Feeding a padded shard to full_tensor() publishes the padding as extra
@@ -1088,9 +1092,19 @@ class FSDPEngine(BaseEngine):
                 )
                 retained = None
         if isinstance(param, DTensor):
-            if retained is not None:
+            local = param.to_local()
+            # from_local infers the global shape from this rank's shard. A
+            # 3-element hc_*_scale sharded over 8 ranks is empty on some
+            # ranks, and that inference collapses the gathered tensor to
+            # shape [0]. Pass the original global shape.
+            if retained is not None and tuple(retained.shape) == tuple(local.shape):
                 placed = DTensor.from_local(
-                    retained, param.device_mesh, param.placements, run_check=False
+                    retained,
+                    param.device_mesh,
+                    param.placements,
+                    run_check=False,
+                    shape=param.shape,
+                    stride=param.stride(),
                 )
                 exported = placed.full_tensor()
             else:

@@ -1198,7 +1198,9 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
         # host copy under cpu offload; uploading it again is the extra H2D.
         retained = self._retained_device_local(param)
         if retained is not None and tuple(retained.shape) == tuple(local.shape):
-            materialized = retained
+            # Same storage as the updated shard. detach so the IPC send does
+            # not try to serialize a non-leaf tensor that requires grad.
+            materialized = retained.detach()
         else:
             materialized = local.to(get_device_id(), non_blocking=True)
         yield from split_fused_expert_tensor(name, materialized, first_expert_id=first_expert_id)

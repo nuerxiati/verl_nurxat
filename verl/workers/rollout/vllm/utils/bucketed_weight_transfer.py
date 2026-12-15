@@ -249,6 +249,11 @@ class BucketedWeightSender:
         """Send a weight larger than the bucket size via cuda ipc or share memory."""
         logger.debug(f"Direct sending large weight {name}({weight.shape}, {weight.dtype})")
         # TODO: support fallback to shared memory
+        if weight.device.type == get_device_name():
+            # A shard AdamWSwap kept on device is the parameter itself: a non-leaf
+            # tensor that still requires grad. NPU IPC refuses to serialize that.
+            # detach shares the same storage, so this is not another H2D.
+            weight = weight.detach()
         handle = reduce_tensor(weight)
         bucket_meta: dict[str, TensorMetadata] = {}
         bucket_meta[name] = {
