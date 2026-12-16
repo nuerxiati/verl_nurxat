@@ -1094,7 +1094,9 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
                 plan["early_stop"] = False
                 memory["recompute_plan"] = plan
         turbo["memory"] = memory
-        self.engine_config.turbo_config = turbo
+        # EngineConfig freezes field assignment. The loader needs a plain dict,
+        # so replace the mapping without going through the frozen setattr.
+        object.__setattr__(self.engine_config, "turbo_config", turbo)
 
     def _init_turbo_config(self):
         self._enable_packed_tnd_cp()
