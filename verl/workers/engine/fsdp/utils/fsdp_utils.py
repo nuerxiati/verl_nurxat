@@ -227,6 +227,17 @@ def load_fsdp_model_to_gpu(model: FSDP):
 def load_fsdp2_model_to_gpu(model):
     device = get_device_id()
     model.to(device, non_blocking=True)
+    # Host-offload Engram tables must stay on CPU. Module.to() moves every
+    # parameter, and the fetch path then index_selects a NPU table into a CPU
+    # buffer. Put those weights back. FSDP CPUOffloadPolicy does not call this
+    # function, so the offload_policy=True baseline is unchanged.
+    # 1216 已在 components_v2 验证；v3 缺这段会在 old_log_prob 上 device mismatch。
+    for module in model.modules():
+        if not getattr(module, "uses_host_offload", False):
+            continue
+        weight = getattr(module, "weight", None)
+        if isinstance(weight, torch.Tensor) and weight.device.type != "cpu":
+            weight.data = weight.data.to("cpu")
 
 
 @torch.no_grad()
