@@ -582,3 +582,20 @@ class LLMServerManager:
     async def stop_profile(self):
         """Stop profiling on all rollout replicas."""
         await asyncio.gather(*[replica.stop_profile() for replica in self.rollout_replicas])
+
+    @auto_await
+    async def start_memory_snapshot(self):
+        """Enable memory-history recording in all rollout replicas' engine workers."""
+        await asyncio.gather(*[replica.start_memory_snapshot() for replica in self.rollout_replicas])
+
+    @auto_await
+    async def dump_memory_snapshot(self, tag: str = "rollout", sub_dir: str = None):
+        """Dump all rollout replicas' engine-worker memory history."""
+        await asyncio.gather(
+            *[replica.dump_memory_snapshot(tag=tag, sub_dir=sub_dir) for replica in self.rollout_replicas]
+        )
+
+    @auto_await
+    async def stop_memory_snapshot(self):
+        """Stop memory-history recording in all rollout replicas' engine workers."""
+        await asyncio.gather(*[replica.stop_memory_snapshot() for replica in self.rollout_replicas])

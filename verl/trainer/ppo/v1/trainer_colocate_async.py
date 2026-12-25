@@ -11,6 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import os
+
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer, register_trainer
 from verl.utils.profiler import marked_timer
 from verl.workers.rollout.llm_server import FullyAsyncLLMServerClient
@@ -31,7 +33,28 @@ class PPOTrainerColocateAsync(PPOTrainer):
         # update weights after loading checkpoint
         self.checkpoint_manager.update_weights(self.global_steps)
 
+    def _mem_snapshot_step(self) -> int:
+        """Global step at which to capture end-to-end NPU memory snapshots (0 = off).
+
+        Set via VERL_DSV41_MEM_SNAPSHOT_STEP; snapshots land in
+        VERL_DSV41_MEM_SNAPSHOT_DIR.
+        """
+        return int(os.getenv("VERL_DSV41_MEM_SNAPSHOT_STEP", "0") or 0)
+
+    def on_step_begin(self):
+        # Start recording on the rollout engine and the idle training workers so
+        # the later dumps cover one inference window and log_prob + actor update.
+        if self._mem_snapshot_step() == self.global_steps:
+            self.llm_server_manager.start_memory_snapshot()
+            self.actor_rollout_wg.start_memory_snapshot()
+
     def on_step_end(self):
+        if self._mem_snapshot_step() == self.global_steps:
+            self.actor_rollout_wg.dump_memory_snapshot(
+                tag=f"train_step{self.global_steps}", sub_dir=f"step{self.global_steps}"
+            )
+            self.actor_rollout_wg.stop_memory_snapshot()
+            self.llm_server_manager.stop_memory_snapshot()
         with marked_timer("update_weights", self.timing_raw, color="red"):
             # wake up all replicas to update weights
             self.checkpoint_manager.update_weights(self.global_steps)
@@ -41,6 +64,11 @@ class PPOTrainerColocateAsync(PPOTrainer):
     def on_sample_end(self):
         # abort all unfinished requests and pause generation
         self.checkpoint_manager.abort_replicas()
+        # Dump the rollout-phase snapshot before sleep frees weights and kv cache.
+        if self._mem_snapshot_step() == self.global_steps:
+            self.llm_server_manager.dump_memory_snapshot(
+                tag=f"rollout_step{self.global_steps}", sub_dir=f"step{self.global_steps}"
+            )
         # sleep all replicas to discard weights and kv cache
         self.checkpoint_manager.sleep_replicas()
         if self.curr_step_profile:

@@ -341,6 +341,20 @@ class RolloutReplica(ABC):
         """Stop profiling on the replica."""
         await asyncio.gather(*[server.stop_profile.remote() for server in self.servers])
 
+    async def start_memory_snapshot(self):
+        """Enable memory-history recording in the replica's engine workers (vLLM only)."""
+        await asyncio.gather(*[server.start_memory_snapshot.remote() for server in self.servers])
+
+    async def dump_memory_snapshot(self, tag: str = "rollout", sub_dir: str = None):
+        """Dump the replica's engine-worker memory history (vLLM only)."""
+        await asyncio.gather(
+            *[server.dump_memory_snapshot.remote(tag=tag, sub_dir=sub_dir) for server in self.servers]
+        )
+
+    async def stop_memory_snapshot(self):
+        """Stop memory-history recording in the replica's engine workers (vLLM only)."""
+        await asyncio.gather(*[server.stop_memory_snapshot.remote() for server in self.servers])
+
 
 class RolloutReplicaRegistry:
     """Factory for managing rollout replica implementations."""

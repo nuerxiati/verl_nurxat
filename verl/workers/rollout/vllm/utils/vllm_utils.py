@@ -634,6 +634,25 @@ class vLLMColocateWorkerExtension:
         logger.info(f"Loaded {loaded_count} Engram/PLE tensor(s) from safetensors under {model_path!r}")
         return loaded_count
 
+    def start_memory_snapshot(self):
+        """Enable allocator memory-history recording in this engine worker process."""
+        from verl.utils.memory_utils import start_mem_snapshot_recording
+
+        return start_mem_snapshot_recording()
+
+    def dump_memory_snapshot(self, tag: str = "rollout", sub_dir: str = None):
+        """Dump this engine worker's recorded memory history to VERL_DSV41_MEM_SNAPSHOT_DIR."""
+        from verl.utils.memory_utils import dump_mem_snapshot
+
+        path = dump_mem_snapshot(tag=tag, sub_dir=sub_dir)
+        return str(path) if path is not None else None
+
+    def stop_memory_snapshot(self):
+        """Stop allocator memory-history recording in this engine worker process."""
+        from verl.utils.memory_utils import stop_mem_snapshot_recording
+
+        stop_mem_snapshot_recording()
+
 
 class SuppressSignalInThread:
     def __enter__(self):

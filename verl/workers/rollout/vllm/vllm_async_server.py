@@ -1210,6 +1210,31 @@ class vLLMHttpServer:
             and self.profiler_controller.is_discrete_mode()
         )
 
+    async def start_memory_snapshot(self):
+        """Enable NPU memory-history recording in the engine worker processes.
+
+        collective_rpc only reaches the TP workers of a single DP shard. DP shards
+        are symmetric, so one shard is representative for the rollout snapshot.
+        """
+        if self.node_rank != 0:
+            return
+        await self.engine.collective_rpc(method="start_memory_snapshot")
+
+    async def dump_memory_snapshot(self, tag: str = "rollout", sub_dir: str = None):
+        """Dump the engine workers' recorded memory history to VERL_DSV41_MEM_SNAPSHOT_DIR."""
+        if self.node_rank != 0:
+            return
+        await self.engine.collective_rpc(
+            method="dump_memory_snapshot",
+            kwargs={"tag": tag, "sub_dir": sub_dir},
+        )
+
+    async def stop_memory_snapshot(self):
+        """Stop memory-history recording in the engine worker processes."""
+        if self.node_rank != 0:
+            return
+        await self.engine.collective_rpc(method="stop_memory_snapshot")
+
     async def start_profile(self, **kwargs):
         if self.node_rank != 0:
             return
