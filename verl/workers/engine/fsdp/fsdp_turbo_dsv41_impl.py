@@ -1050,6 +1050,26 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
             return _KeepTrainFlagEvalCtx(inner, self.module)
         return inner
 
+    def _dsv41_parameter_dtype(self) -> torch.dtype:
+        """Stored parameter dtype for non-Engram weights.
+
+        ``model_dtype`` is the verl knob for the dtype the model is built and loaded
+        in. The generic FSDP engine reads it; this engine used to ignore it and
+        hardcode bf16, which also made ``fsdp_plan.param_dtype`` a no-op whenever
+        the stored weights were already bf16. Host-offload Engram tables are
+        skipped by ``prepare_deepseek_v41_model_for_fsdp`` and stay at the
+        checkpoint dtype.
+        """
+        from verl.utils.tensor.torch_dtypes import PrecisionType
+
+        torch_dtype = self.engine_config.model_dtype
+        if torch_dtype is None:
+            # Match FSDPEngine._build_module: training keeps fp32 master weights.
+            torch_dtype = torch.float32 if not self.engine_config.forward_only else torch.bfloat16
+        if isinstance(torch_dtype, torch.dtype):
+            return torch_dtype
+        return PrecisionType.to_dtype(torch_dtype)
+
     def _tnd_cp_active(self) -> bool:
         config = getattr(self, "fsdp_turbo_config", None)
         if config is None:
@@ -1569,10 +1589,19 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
         # The checkpoint loader materializes every parameter below; skip the costly
         # random fill (expert tensors alone take >10 min across 8 ranks).
         initialize_deepseek_v41_model(training_model, initialize_weights=False)
+        parameter_dtype = self._dsv41_parameter_dtype()
+        fsdp_plan = self.fsdp_turbo_config.distributed.fsdp_plan
+        _log_rank0(
+            "dsv41 dtypes: model_dtype=%s parameter_dtype=%s param_dtype=%s reduce_dtype=%s",
+            self.engine_config.model_dtype,
+            parameter_dtype,
+            fsdp_plan.param_dtype,
+            fsdp_plan.reduce_dtype,
+        )
         training_model = prepare_deepseek_v41_model_for_fsdp(
             training_model,
             device=torch.accelerator.current_accelerator(),
-            parameter_dtype=torch.bfloat16,
+            parameter_dtype=parameter_dtype,
         )
 
         # [mem-debug 2026-10-09] The actor update plateaus at ~60 GB/card regardless of the
